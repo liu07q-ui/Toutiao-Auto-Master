@@ -102,9 +102,19 @@ async def fetch_article(url: str) -> dict | None:
     # Images
     if not result["images"]:
         for img in soup.find_all("img"):
-            src = img.get("src") or img.get("data-src") or img.get("data-original") or ""
-            if src and src.startswith("http") and not any(s in src for s in ["avatar", "icon", "logo", "qr", "1x1", "beacon"]):
+            src = (img.get("src") or img.get("data-src")
+                   or img.get("data-original") or img.get("data-lazy-src")
+                   or img.get("srcset") or "")
+            if src and src.startswith("http") and not any(
+                s in src for s in ["avatar", "icon", "logo", "qr", "1x1", "beacon", "pixel"]
+            ):
                 result["images"].append(src)
+        if not result["images"] and result["body"]:
+            body_soup = BeautifulSoup(result["body"], "lxml")
+            for img in body_soup.find_all("img"):
+                src = img.get("src") or img.get("data-src") or ""
+                if src and src.startswith("http"):
+                    result["images"].append(src)
 
     # Author / time
     if not result["author"]:
@@ -156,10 +166,26 @@ def _extract_render_data(data: dict) -> dict | None:
 
 
 async def fetch_article_via_browser(page, url: str) -> dict | None:
-    """用 Playwright 浏览器渲染后抓取"""
+    """用 Playwright 浏览器渲染后抓取（含懒加载图片触发）"""
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=25000)
         await asyncio.sleep(2)
+
+        # 滚动触发懒加载图片
+        await page.evaluate("""() => {
+            let scrollTop = 0;
+            const step = 400;
+            const maxScroll = document.body.scrollHeight || 5000;
+            const timer = setInterval(() => {
+                scrollTop += step;
+                window.scrollTo(0, scrollTop);
+                if (scrollTop >= maxScroll) {
+                    clearInterval(timer);
+                    window.scrollTo(0, 0);
+                }
+            }, 200);
+        }""")
+        await asyncio.sleep(3)
 
         result = await page.evaluate("""() => {
             const getText = (sel) => {
@@ -188,11 +214,35 @@ async def fetch_article_via_browser(page, url: str) -> dict | None:
             const body = bodyEl ? bodyEl.textContent.trim() : '';
 
             const images = [];
+            const seen = new Set();
             document.querySelectorAll('img').forEach(img => {
-                const src = img.src || img.getAttribute('data-src') || '';
-                if (src && src.startsWith('http') && !src.includes('avatar') && !src.includes('icon'))
-                    images.push(src);
+                const src = img.src || img.getAttribute('data-src')
+                         || img.getAttribute('data-original')
+                         || img.getAttribute('data-lazy-src')
+                         || img.getAttribute('srcset')
+                         || '';
+                let imgSrc = src;
+                if (imgSrc && imgSrc.includes(' ')) {
+                    imgSrc = imgSrc.split(' ')[0];
+                }
+                if (imgSrc && imgSrc.startsWith('http') && !seen.has(imgSrc)
+                    && !imgSrc.includes('avatar') && !imgSrc.includes('icon')
+                    && !imgSrc.includes('logo') && !imgSrc.includes('beacon')
+                    && !imgSrc.includes('1x1') && !imgSrc.includes('pixel')) {
+                    seen.add(imgSrc);
+                    images.push(imgSrc);
+                }
             });
+            if (images.length === 0 && bodyEl) {
+                bodyEl.querySelectorAll('img').forEach(img => {
+                    const s = img.src || img.getAttribute('data-src')
+                           || img.getAttribute('data-original') || '';
+                    if (s && s.startsWith('http') && !seen.has(s)) {
+                        seen.add(s);
+                        images.push(s);
+                    }
+                });
+            }
 
             const author = getText('[class*="author"]') || getText('[class*="name"]');
             const time = getText('[class*="time"]') || getText('time');
@@ -201,7 +251,8 @@ async def fetch_article_via_browser(page, url: str) -> dict | None:
 
         if result and result.get("title") and result.get("body"):
             result["source_url"] = page.url
-            logger.info(f"Browser scraped: {result['title'][:40]}... ({len(result['body'])} chars)")
+            logger.info(f"Browser scraped: {result['title'][:40]}... "
+                        f"({len(result['body'])} chars, {len(result['images'])} images)")
             return result
     except Exception as e:
         logger.error(f"Browser scrape failed: {e}")
